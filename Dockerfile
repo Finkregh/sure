@@ -9,8 +9,10 @@ WORKDIR /rails
 
 # Install base packages
 # poppler-utils provides pdftoppm, required for the PDF vision processing path
+# sqlcipher reads MoneyMoney's encrypted database for the MoneyMoney importer;
+# the binary stays out of the build stage because no extension is compiled.
 RUN apt-get update -qq \
-    && apt-get install --no-install-recommends -y curl libvips postgresql-client libyaml-0-2 procps libjemalloc2 poppler-utils \
+    && apt-get install --no-install-recommends -y curl libvips postgresql-client libyaml-0-2 procps libjemalloc2 poppler-utils sqlcipher \
     && rm -rf /var/lib/apt/lists /var/cache/apt/archives
 
 # Set production environment
