@@ -41,10 +41,19 @@
                         placeholder: is_new_record ? t("bunq_items.panel.fields.api_key.placeholder_new") : t("bunq_items.panel.fields.api_key.placeholder_update"),
                         type: :password %>
 
-    <%= form.text_field :api_base_url,
-                        label: t("bunq_items.panel.fields.api_base_url.label"),
-                        placeholder: is_new_record ? t("bunq_items.panel.fields.api_base_url.placeholder_new") : t("bunq_items.panel.fields.api_base_url.placeholder_update"),
-                        value: bunq_item.api_base_url %>
+    <%
+      # Production is stored as an empty value, so Provider::Bunq keeps resolving
+      # PRODUCTION_BASE_URL itself instead of this row pinning a copy of it.
+      base_url_choices = [
+        [ t("bunq_items.panel.fields.api_base_url.options.production"), "" ],
+        [ t("bunq_items.panel.fields.api_base_url.options.sandbox"), Provider::Bunq::SANDBOX_BASE_URL ]
+      ]
+      base_url_choices << [ t("bunq_items.panel.fields.api_base_url.options.custom", url: bunq_item.api_base_url), bunq_item.api_base_url ] if bunq_item.api_base_url_choice == :custom
+    %>
+    <%= form.select :api_base_url,
+                    base_url_choices,
+                    { label: t("bunq_items.panel.fields.api_base_url.label"),
+                      selected: bunq_item.api_base_url.presence || "" } %>
 
     <div class="flex justify-end">
       <%= form.submit is_new_record ? t("bunq_items.panel.save_button") : t("bunq_items.panel.update_button"),
