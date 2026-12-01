@@ -72,6 +72,35 @@ class Import::ConfigurationsControllerTest < ActionDispatch::IntegrationTest
     assert_response :success
   end
 
+  test "the MoneyMoney wizard names the account an IBAN would duplicate" do
+    sparkonto = accounts(:depository)
+    sparkonto.update!(name: "Sparkonto", notes: "IBAN NL58BUNQ2070945626")
+    money_money = money_money_import_with_iban("NL58BUNQ2070945626")
+    money_money.prepare_account_mappings!
+    mapping = money_money.account_mappings.sole
+
+    patch import_configuration_url(money_money), params: {
+      accounts: { mapping.id => { disposition: "new", target_id: "" } }
+    }
+
+    assert_redirected_to import_configuration_url(money_money)
+    assert_match "Sparkonto", flash[:alert]
+    assert_match "NL58BUNQ2070945626", flash[:alert]
+    assert_equal "link", mapping.reload.disposition
+    assert_equal sparkonto, mapping.mappable
+  end
+
+  test "the MoneyMoney wizard renders the IBAN match and the summary" do
+    accounts(:depository).update!(name: "Sparkonto", notes: "IBAN NL58BUNQ2070945626")
+    money_money = money_money_import_with_iban("NL58BUNQ2070945626")
+
+    get import_configuration_url(money_money)
+
+    assert_response :success
+    assert_select "p", text: /matched by IBAN to Sparkonto/
+    assert_select "p", text: /1 matched \(1 by IBAN\)/
+  end
+
   test "updating a valid configuration regenerates rows" do
     TransactionImport.any_instance.expects(:generate_rows_from_csv).once
 
@@ -104,4 +133,22 @@ class Import::ConfigurationsControllerTest < ActionDispatch::IntegrationTest
     assert_equal "Account", @import.account_col_label
     assert_equal "1.234,56", @import.number_format
   end
+
+  private
+
+    def money_money_import_with_iban(iban)
+      record = {
+        type: "Account",
+        data: {
+          id: "mm-account-1", name: "Savings", currency: "EUR",
+          balance: "0.0", cash_balance: "0.0", accountable_type: "Depository",
+          accountable: {}, iban: iban, account_number: nil, bic: nil,
+          institution_name: nil, notes: nil, status: "active"
+        }
+      }
+
+      @user.family.imports.create!(
+        type: "MoneyMoneyImport", status: "pending", raw_file_str: record.to_json
+      )
+    end
 end

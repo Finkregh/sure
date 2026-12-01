@@ -8,6 +8,26 @@ class ImportsControllerTest < ActionDispatch::IntegrationTest
     ensure_tailwind_build
   end
 
+  test "the success page links the bookings an import could not match" do
+    import = @user.family.imports.create!(
+      type: "MoneyMoneyImport", status: "complete",
+      raw_file_str: { type: "Category", data: { id: "mm-category-1", name: "Essen" } }.to_json
+    )
+    import.update!(summary: {
+      "records" => { "transactions" => { "ambiguous" => 2 } },
+      "ambiguous_matches" => [
+        { "account" => "Checking", "date" => "2025-06-16", "amount" => "1.0", "name" => "B.O. Lorenzen" }
+      ]
+    })
+
+    get import_url(import)
+
+    assert_response :success
+    assert_select "p", text: /2 bookings could not be matched/
+    # The tag is what makes those rows findable after the wizard is gone.
+    assert_select "a[href*=?]", "import-match-failure-#{import.id}"
+  end
+
   test "gets index" do
     get imports_url
 
