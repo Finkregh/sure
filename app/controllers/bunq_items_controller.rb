@@ -85,10 +85,7 @@ class BunqItemsController < ApplicationController
       return
     end
 
-    @bunq_accounts = bunq_item.bunq_accounts
-                                                .left_joins(:account_provider)
-                                                .where(account_providers: { id: nil })
-                                                .order(:name)
+    @bunq_accounts = bunq_item.unlinked_bunq_accounts.order(:name)
 
     # The wizard is a Turbo frame; the page itself is already rendered behind it.
     render layout: false
@@ -116,6 +113,13 @@ class BunqItemsController < ApplicationController
       # Skip if already linked
       if bunq_account.account_provider.present?
         already_linked_count += 1
+        next
+      end
+
+      # A stale form or a hand-made request must not turn a cancelled or
+      # pending account into a Sure account.
+      unless BunqAccount::LINKABLE_STATUSES.include?(bunq_account.account_status)
+        invalid_count += 1
         next
       end
 
@@ -149,10 +153,7 @@ class BunqItemsController < ApplicationController
       return
     end
 
-    @bunq_accounts = @bunq_item.bunq_accounts
-                                                      .left_joins(:account_provider)
-                                                      .where(account_providers: { id: nil })
-                                                      .order(:name)
+    @bunq_accounts = @bunq_item.unlinked_bunq_accounts.order(:name)
 
     render layout: false
   end
@@ -167,6 +168,11 @@ class BunqItemsController < ApplicationController
     end
 
     bunq_account = bunq_item.bunq_accounts.find(params[:bunq_account_id])
+
+    unless BunqAccount::LINKABLE_STATUSES.include?(bunq_account.account_status)
+      redirect_to accounts_path, alert: t(".provider_account_not_active")
+      return
+    end
 
     if bunq_account.account_provider.present?
       redirect_to account_path(account), alert: t(".provider_account_already_linked")
@@ -207,6 +213,7 @@ class BunqItemsController < ApplicationController
       bunq_account = @bunq_item.bunq_accounts.find_by(id: bunq_account_id)
       next unless bunq_account
       next if bunq_account.account_provider.present?
+      next unless BunqAccount::LINKABLE_STATUSES.include?(bunq_account.account_status)
 
       accountable_type = infer_accountable_type(config[:account_type], config[:subtype])
       account = create_account_from_bunq(bunq_account, accountable_type, config)
