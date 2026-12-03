@@ -118,7 +118,7 @@ class BunqItemsController < ApplicationController
 
       # A stale form or a hand-made request must not turn a cancelled or
       # pending account into a Sure account.
-      unless BunqAccount::LINKABLE_STATUSES.include?(bunq_account.account_status)
+      unless bunq_account.linkable?
         invalid_count += 1
         next
       end
@@ -169,7 +169,7 @@ class BunqItemsController < ApplicationController
 
     bunq_account = bunq_item.bunq_accounts.find(params[:bunq_account_id])
 
-    unless BunqAccount::LINKABLE_STATUSES.include?(bunq_account.account_status)
+    unless bunq_account.linkable?
       redirect_to accounts_path, alert: t(".provider_account_not_active")
       return
     end
@@ -213,7 +213,7 @@ class BunqItemsController < ApplicationController
       bunq_account = @bunq_item.bunq_accounts.find_by(id: bunq_account_id)
       next unless bunq_account
       next if bunq_account.account_provider.present?
-      next unless BunqAccount::LINKABLE_STATUSES.include?(bunq_account.account_status)
+      next unless bunq_account.linkable?
 
       accountable_type = infer_accountable_type(config[:account_type], config[:subtype])
       account = create_account_from_bunq(bunq_account, accountable_type, config)
