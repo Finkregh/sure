@@ -1,0 +1,327 @@
+require "test_helper"
+
+class Provider::BunqTest < ActiveSupport::TestCase
+  # HTTParty's response object, narrowed to what the client reads from it.
+  FakeResponse = Struct.new(:code, :body, :headers, keyword_init: true) do
+    def success?
+      code.to_i.between?(200, 299)
+    end
+  end
+
+  BASE = Provider::Bunq::SANDBOX_BASE_URL
+
+  setup do
+    @item = bunq_items(:one)
+    @item.update!(
+      api_base_url: BASE,
+      private_key: nil,
+      installation_token: nil,
+      installation_id: nil,
+      device_server_id: nil,
+      session_token: nil,
+      bunq_user_id: nil
+    )
+    @calls = []
+  end
+
+  test "registers an installation, a device and a signed session" do
+    stub_bunq(
+      "installation" => [ response(
+        "Id" => { "id" => 1 },
+        "Token" => { "token" => "installation-token" },
+        "ServerPublicKey" => { "server_public_key" => "-----BEGIN PUBLIC KEY-----\nserver\n" }
+      ) ],
+      "device-server" => [ response("Id" => { "id" => 2 }) ],
+      "session-server" => [ response(
+        "Id" => { "id" => 3 },
+        "Token" => { "token" => "session-token" },
+        "UserPerson" => { "id" => 18_221_791, "display_name" => "Test User" }
+      ) ]
+    ) do
+      assert_equal "18221791", Provider::Bunq.new(@item).user_id
+    end
+
+    installation, device, session = @calls
+
+    # POST /installation is the only unauthenticated call bunq accepts, and it is
+    # where the RSA key pair the client keeps is created.
+    assert_equal "#{BASE}/installation", installation[:url]
+    refute installation[:headers].key?("X-Bunq-Client-Authentication")
+    public_key = JSON.parse(installation[:body]).fetch("client_public_key")
+    assert_includes public_key, "BEGIN PUBLIC KEY"
+
+    # Device registration authenticates with the installation token, not the API key.
+    assert_equal "installation-token", device[:headers]["X-Bunq-Client-Authentication"]
+    assert_equal "sandbox_bunq_api_key", JSON.parse(device[:body]).fetch("secret")
+
+    # Starting a session authenticates with the installation token *and* a signature
+    # over the body, made with the private key created a moment earlier.
+    assert_equal "installation-token", session[:headers]["X-Bunq-Client-Authentication"]
+    assert_signature_valid(session)
+
+    @item.reload
+    assert_equal "1", @item.installation_id
+    assert_equal "installation-token", @item.installation_token
+    assert_equal "2", @item.device_server_id
+    assert_equal "session-token", @item.session_token
+    assert_equal "18221791", @item.bunq_user_id
+    assert_includes @item.private_key, "BEGIN RSA PRIVATE KEY"
+  end
+
+  test "reuses the stored session instead of re-running the handshake" do
+    @item.update!(session_token: "session-token", bunq_user_id: "18221791")
+
+    stub_bunq(
+      "user/18221791/monetary-account" => [ response(
+        "MonetaryAccountBank" => {
+          "id" => 2_428_053,
+          "description" => "Main account",
+          "balance" => { "value" => "1500.25", "currency" => "EUR" },
+          "status" => "ACTIVE"
+        },
+        "Pagination" => { "older_id" => nil, "newer_id" => nil }
+      ) ]
+    ) do
+      accounts = Provider::Bunq.new(@item).list_monetary_accounts
+
+      assert_equal 1, accounts.size
+      assert_equal "MonetaryAccountBank", accounts.first["type"]
+      assert_equal "Main account", accounts.first["description"]
+    end
+
+    assert_equal 1, @calls.size
+    assert_equal "session-token", @calls.first[:headers]["X-Bunq-Client-Authentication"]
+    assert_equal Provider::Bunq::PAGE_SIZE, @calls.first[:query][:count]
+  end
+
+  test "keeps a payment's own type when unwrapping the response" do
+    @item.update!(session_token: "session-token", bunq_user_id: "18221791")
+
+    stub_bunq(
+      "user/18221791/monetary-account/2428053/payment" => [
+        response(
+          { "Payment" => { "id" => 1, "created" => "2026-11-20 09:16:50.000000", "type" => "FIS" } },
+          "Pagination" => { "older_id" => nil }
+        )
+      ]
+    ) do
+      row = Provider::Bunq.new(@item).list_payments("2428053", since: Date.new(2026, 11, 1)).sole
+
+      # `type` is the payment's own documented type; the wrapper name lives beside it.
+      assert_equal "FIS", row["type"]
+      assert_equal "Payment", row["object_type"]
+    end
+  end
+
+  test "falls back to the wrapper name for an object without its own type" do
+    @item.update!(session_token: "session-token", bunq_user_id: "18221791")
+
+    stub_bunq(
+      "user/18221791/monetary-account" => [ response(
+        "MonetaryAccountSavings" => {
+          "id" => 2_428_054,
+          "description" => "Rainy day",
+          "balance" => { "value" => "250.00", "currency" => "EUR" },
+          "status" => "ACTIVE"
+        },
+        "Pagination" => { "older_id" => nil }
+      ) ]
+    ) do
+      account = Provider::Bunq.new(@item).list_monetary_accounts.sole
+
+      assert_equal "MonetaryAccountSavings", account["type"]
+      assert_equal "MonetaryAccountSavings", account["object_type"]
+    end
+  end
+
+  test "follows older_id across pages and stops at the sync window" do
+    @item.update!(session_token: "session-token", bunq_user_id: "18221791")
+
+    stub_bunq(
+      "user/18221791/monetary-account/2428053/payment" => [
+        response(
+          payment(id: 3, created: "2026-11-28 10:00:00.000000"),
+          payment(id: 2, created: "2026-11-27 10:00:00.000000"),
+          "Pagination" => { "older_url" => "/v1/user/18221791/monetary-account/2428053/payment?count=200&older_id=2" }
+        ),
+        response(
+          payment(id: 1, created: "2026-01-04 10:00:00.000000"),
+          "Pagination" => { "older_id" => nil }
+        )
+      ]
+    ) do
+      payments = Provider::Bunq.new(@item).list_payments("2428053", since: Date.new(2026, 11, 1))
+
+      # The second page is entirely older than the window; paging stops there but the
+      # page itself is still returned, because a sync should not drop what it fetched.
+      assert_equal [ 3, 2, 1 ], payments.map { |p| p["id"] }
+    end
+
+    assert_equal 2, @calls.size
+    # The cursor comes out of older_url; a missing top-level older_id used to stop
+    # paging after the first page and cap every account at 200 payments.
+    assert_equal "2", @calls.last[:query][:older_id]
+  end
+
+  test "retries a rate-limited request with the backoff bunq asked for" do
+    @item.update!(session_token: "session-token", bunq_user_id: "18221791")
+
+    stub_bunq(
+      "user/18221791/monetary-account" => [
+        error_response(
+          "Too many requests. You can do a maximum of 3 calls per 3 seconds to this endpoint.",
+          code: 429,
+          headers: { "retry-after" => "0" }
+        ),
+        response("MonetaryAccountBank" => { "id" => 1, "description" => "Main" })
+      ]
+    ) do
+      accounts = Provider::Bunq.new(@item).list_monetary_accounts
+      assert_equal 1, accounts.size
+    end
+
+    assert_equal 2, @calls.size
+  end
+
+  test "surfaces a rate limit with the budget bunq reported when the retry also fails" do
+    @item.update!(session_token: "session-token", bunq_user_id: "18221791")
+    limited = error_response(
+      "Too many requests. You can do a maximum of 3 calls per 3 seconds to this endpoint.",
+      code: 429,
+      headers: { "retry-after" => "0" }
+    )
+    stub_bunq("user/18221791/monetary-account" => [ limited, limited ]) do
+      error = assert_raises(Provider::Bunq::RateLimitError) do
+        Provider::Bunq.new(@item).list_monetary_accounts
+      end
+
+      assert_equal 0, error.retry_after
+      assert_includes error.message, "3 calls per 3 seconds"
+    end
+  end
+
+  test "ignores a trailing slash in the configured base url" do
+    @item.update!(api_base_url: "https://api.bunq.com/v1/")
+
+    assert_equal "https://api.bunq.com/v1", Provider::Bunq.new(@item).base_url
+  end
+
+  # bunq answers device-server with 400, not 403, when the key is not permitted from this
+  # IP. That is the failure the deployed instance hit, and as a generic http_error it hid
+  # the one cause the user can fix in the bunq app.
+  test "reports bunq's IP-bound credential refusal as an IP error" do
+    @item.update!(session_token: "session-token", bunq_user_id: "18221791")
+
+    stub_bunq(
+      "user/18221791/monetary-account" => [ error_response(
+        "User credentials are incorrect. Incorrect API key or IP address.", code: 400
+      ) ]
+    ) do
+      error = assert_raises(Provider::Bunq::IpNotWhitelistedError) do
+        Provider::Bunq.new(@item).list_monetary_accounts
+      end
+
+      assert_equal :ip_not_whitelisted, error.error_type
+    end
+
+    # A refused credential cannot fix itself, so it must not be retried (and must not
+    # spend the setup-endpoint rate limit on a second handshake).
+    assert_equal 1, @calls.size
+  end
+
+  test "reports an IP the installation was not created on as its own error" do
+    @item.update!(session_token: "session-token", bunq_user_id: "18221791")
+
+    stub_bunq(
+      "user/18221791/monetary-account" => [ error_response(
+        "The IP address used is not whitelisted for this API key.", code: 403
+      ) ]
+    ) do
+      assert_raises(Provider::Bunq::IpNotWhitelistedError) do
+        Provider::Bunq.new(@item).list_monetary_accounts
+      end
+    end
+  end
+
+  test "rebuilds the session once when bunq no longer accepts it" do
+    @item.update!(
+      session_token: "stale-token",
+      bunq_user_id: "18221791",
+      installation_id: "1",
+      installation_token: "installation-token",
+      device_server_id: "2",
+      private_key: OpenSSL::PKey::RSA.new(2048).to_pem
+    )
+
+    stub_bunq(
+      "user/18221791/monetary-account" => [
+        error_response("Session expired", code: 401),
+        response("MonetaryAccountBank" => { "id" => 1, "description" => "Main" })
+      ],
+      "session-server" => [ response(
+        "Token" => { "token" => "fresh-token" },
+        "UserPerson" => { "id" => 18_221_791 }
+      ) ]
+    ) do
+      accounts = Provider::Bunq.new(@item).list_monetary_accounts
+
+      assert_equal 1, accounts.size
+    end
+
+    # A session that died needs a new session, not a new installation or device:
+    # those cost setup-endpoint rate limit and leave a DeviceServer behind on bunq.
+    paths = @calls.map { |call| call[:url].delete_prefix("#{BASE}/") }
+    assert_equal 1, paths.count("session-server")
+    refute_includes paths, "installation"
+    refute_includes paths, "device-server"
+    assert_equal "fresh-token", @item.reload.session_token
+  end
+
+  private
+
+    def stub_bunq(responses)
+      handler = lambda do |url, options = {}|
+        @calls << { url: url, headers: options[:headers] || {}, body: options[:body], query: options[:query] || {} }
+        path = url.delete_prefix("#{BASE}/")
+        queue = responses[path]
+        raise "unexpected bunq request: #{path}" if queue.blank?
+
+        queue.size > 1 ? queue.shift : queue.first
+      end
+
+      Provider::Bunq.stub(:get, handler) do
+        Provider::Bunq.stub(:post, handler) do
+          yield
+        end
+      end
+    end
+
+    def response(*objects)
+      FakeResponse.new(code: 200, headers: {}, body: { "Response" => objects }.to_json)
+    end
+
+    def error_response(description, code:, headers: {})
+      FakeResponse.new(
+        code: code,
+        headers: headers,
+        body: {
+          "Error" => [ {
+            "error_description" => description,
+            "error_description_translated" => description
+          } ]
+        }.to_json
+      )
+    end
+
+    def payment(id:, created:)
+      { "Payment" => { "id" => id, "created" => created, "amount" => { "value" => "-1.00", "currency" => "EUR" } } }
+    end
+
+    def assert_signature_valid(call)
+      private_key = OpenSSL::PKey::RSA.new(@item.reload.private_key)
+      signature = Base64.strict_decode64(call[:headers].fetch("X-Bunq-Client-Signature"))
+
+      assert private_key.verify(OpenSSL::Digest.new("SHA256"), signature, call[:body]),
+        "session-server signature does not verify against the installation private key"
+    end
+end
