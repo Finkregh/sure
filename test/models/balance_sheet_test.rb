@@ -284,6 +284,97 @@ class BalanceSheetTest < ActiveSupport::TestCase
     end
   end
 
+  # An account's cached balance and its own history can disagree. The balance
+  # sheet read only the cache, so an account whose cache was never refreshed
+  # disappeared from `assets.current` while its own series kept counting it —
+  # the §5 contradiction in the MoneyMoney analysis (3 197.46 against
+  # 473 197.46, a 350 000 property and a 120 000 loan both missing).
+  test "an account with a current anchor is reported at the anchor, not its stale cache" do
+    property = create_account(name: "Haus", balance: 0, accountable: Property.new)
+    property.entries.create!(
+      name: "Valuation", date: Date.current, amount: 350_000, currency: property.currency,
+      entryable: Valuation.new(kind: "current_anchor")
+    )
+
+    sheet = BalanceSheet.new(@family.reload)
+
+    assert_equal 0, property.reload.balance, "the cache is what the bug was about"
+    assert_equal 350_000, sheet.assets.total
+    assert_equal 350_000, sheet.net_worth
+  end
+
+  # The §5 shape from the MoneyMoney analysis, as production has it: a property
+  # valued by a plain valuation (no `current_anchor`, no provider link, cache
+  # never refreshed), a loan the cache says is 0, and a depository account. The
+  # report said 3 197.46 while its own series ended at 473 197.46 because the
+  # house and the loan were read from those stale caches.
+  test "the §5 production shape: a property without a current anchor, a loan and cash" do
+    property = create_account(name: "Alemannenstraße 14", balance: 0, accountable: Property.new)
+    property.entries.create!(
+      name: "Valuation", date: Date.current, amount: 350_000, currency: property.currency,
+      entryable: Valuation.new(kind: "reconciliation")
+    )
+    loan = create_account(name: "Baudarlehen", balance: 0, accountable: Loan.new)
+    loan.entries.create!(
+      name: "Valuation", date: Date.current, amount: 120_000, currency: loan.currency,
+      entryable: Valuation.new(kind: "reconciliation")
+    )
+    create_account(name: "Eingang", balance: 3_197.46, accountable: Depository.new)
+
+    sheet = BalanceSheet.new(@family.reload)
+
+    assert_equal 0, property.reload.balance
+    assert_equal 0, loan.reload.balance
+    assert_equal 350_000 + 3_197.46, sheet.assets.total.to_d
+    assert_equal 120_000, sheet.liabilities.total.to_d
+    assert_equal 233_197.46, sheet.net_worth.to_d
+
+    # The whole point of §5: `current` and the account's own history agreed on
+    # nothing. With the history written as the report reads it, the two have to
+    # match — that is the assertion the production numbers failed.
+    period = Period.custom(start_date: Date.current - 3.days, end_date: Date.current)
+    { property => 350_000, loan => 120_000,
+      @family.accounts.find_by!(name: "Eingang") => 3_197.46 }.each do |account, balance|
+      create_balance(account: account, date: period.start_date, balance: balance)
+      create_balance(account: account, date: period.end_date, balance: balance)
+    end
+
+    series = BalanceSheet.new(@family.reload)
+    history_end = series.net_worth_series(period: period).values.last.value.amount
+
+    assert_equal series.net_worth.to_d, history_end.to_d,
+      "current net worth must agree with the last point of its own history"
+  end
+
+  # A synced liability keeps its bank's figure: its entries are history, and
+  # summing them double counts what the bank balance already reflects.
+  test "a bank-synced liability is reported at its cached bank balance" do
+    card = create_account(name: "PayPal", balance: 19.66, accountable: CreditCard.new)
+    item = @family.fio_items.create!(name: "fio", token: "test")
+    fio_account = FioAccount.create!(fio_item: item, name: "PayPal", iban: nil, currency: "USD")
+    AccountProvider.create!(account: card, provider: fio_account)
+    card.entries.create!(entryable: Transaction.new, date: Date.current, amount: -27.02,
+                         currency: "USD", name: "Gebühr", source: "fio")
+
+    sheet = BalanceSheet.new(@family.reload)
+
+    assert_equal BigDecimal("19.66"), sheet.liabilities.total.to_d
+  end
+
+  # An opening anchor is where a liability's history starts, so the entries after
+  # it are exactly what it does not contain: a loan imported at 120 000 with
+  # 5 000 of repayments owes 115 000, not 120 000.
+  test "a liability is reported at its ledger, not at its opening anchor" do
+    loan = create_account(name: "Baudarlehen", balance: 120_000, accountable: Loan.new)
+    Account::OpeningBalanceManager.new(loan).set_opening_balance(balance: 120_000, date: 1.year.ago.to_date)
+    loan.entries.create!(entryable: Transaction.new, date: 2.months.ago.to_date,
+                         amount: -5_000, currency: "USD", name: "Repayment")
+
+    sheet = BalanceSheet.new(@family.reload)
+
+    assert_equal BigDecimal("115000"), sheet.liabilities.total.to_d
+  end
+
   test "sorts accounts in the user's manual order, new accounts last alphabetically" do
     user = users(:empty)
     user.update!(default_account_order: "manual")
